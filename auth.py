@@ -107,6 +107,8 @@ class LoginGuard:
 
     def failed(self, name: str, ip: str):
         now = time.time()
+        # Drop finished lockouts, so random usernames from an attacker don't pile up.
+        self.locked_until = {k: t for k, t in self.locked_until.items() if t > now}
         for k in self._keys(name, ip):
             q = self.failures[k]
             q.append(now)
@@ -128,8 +130,12 @@ class Sessions:
         self.tokens: dict[str, tuple[str, float]] = {}  # token → (user, expires)
 
     def create(self, user: str) -> str:
+        now = time.time()
+        # Forget expired logins here; otherwise a long-running server keeps every
+        # token it ever issued in memory.
+        self.tokens = {t: v for t, v in self.tokens.items() if v[1] > now}
         token = secrets.token_urlsafe(32)  # 256 random bits: unguessable
-        self.tokens[token] = (user, time.time() + SESSION_HOURS * 3600)
+        self.tokens[token] = (user, now + SESSION_HOURS * 3600)
         return token
 
     def user(self, token: str | None) -> str | None:
@@ -162,17 +168,21 @@ class Limits:
             q.popleft()
         if len(q) >= self.per_minute:
             return f"Too many messages: the limit is {self.per_minute} per minute. Try again in a moment."
-        used = self.tokens[(user, date.today())]
+        used = self.used_today(user)
         if used >= self.daily_tokens:
             return f"Daily limit reached ({used:,} of {self.daily_tokens:,} tokens). It resets tomorrow."
         q.append(now)
         return None
 
     def add_tokens(self, user: str, n: int):
-        self.tokens[(user, date.today())] += n
+        today = date.today()
+        for key in [k for k in self.tokens if k[1] != today]:
+            del self.tokens[key]  # yesterday's counters are no longer needed
+        self.tokens[(user, today)] += n
 
     def used_today(self, user: str) -> int:
-        return self.tokens[(user, date.today())]
+        # .get, not [..]: READING a defaultdict with [..] silently ADDS an entry.
+        return self.tokens.get((user, date.today()), 0)
 
 
 # ── CLI ───────────────────────────────────────────────────────────────────
