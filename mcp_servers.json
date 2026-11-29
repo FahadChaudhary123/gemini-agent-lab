@@ -1,0 +1,17 @@
+{
+  "servers": {
+    "mytools": {
+      "command": ".venv/Scripts/python.exe",
+      "args": ["mcp_server.py"]
+    }
+  },
+  "_examples_not_loaded": {
+    "files": {
+      "command": "npx",
+      "args": ["-y", "@modelcontextprotocol/server-filesystem", "C:/Users/DELL/AI_Agent/documents"]
+    },
+    "remote_http_server": {
+      "url": "https://example.com/mcp"
+    }
+  }
+}

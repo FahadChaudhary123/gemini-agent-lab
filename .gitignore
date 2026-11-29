@@ -1,0 +1,14 @@
+# secrets
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+# local environment
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+# your data and private documents
+data/
+documents/

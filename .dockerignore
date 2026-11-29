@@ -1,0 +1,16 @@
+# Never ship these in the image
+.env
+.env.*
+*.pem
+*.key
+.venv/
+venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+.git/
+
+# Your data: traces, notes, reviews, users, index, playgrounds
+data/
+# Your private documents (the online app doesn't share them)
+documents/

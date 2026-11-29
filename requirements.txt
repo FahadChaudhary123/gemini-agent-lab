@@ -1,0 +1,16 @@
+google-genai
+python-dotenv
+httpx
+tzdata
+pydantic
+beautifulsoup4
+ddgs
+pypdf
+numpy
+langchain
+langchain-google-genai
+langgraph
+fastapi
+uvicorn
+mcp
+pytest

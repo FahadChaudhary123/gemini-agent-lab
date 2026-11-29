@@ -1,0 +1,10 @@
+{
+  "name": "buggy-cart-js",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Frontend cart helpers with planted bugs, for the dev agent to fix",
+  "scripts": {
+    "test": "node --test"
+  }
+}
