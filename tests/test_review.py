@@ -71,6 +71,18 @@ def test_scorer_counts_each_finding_once(demo):
     assert [n for n, hit in ra.score(only_token, demo) if hit] == ["hardcoded admin token"]
 
 
+def test_pr_comment_has_marker_and_cannot_ping_people():
+    body = ra.to_pr_comment("Ask @octocat or @team/admins — mail me@example.com\n")
+    assert body.startswith(ra.COMMENT_MARKER)
+    assert "@octocat" not in body and "@team" not in body and "me@example.com" not in body
+    assert "@​octocat" in body
+
+
+def test_pr_comment_is_cut_to_fit_github():
+    body = ra.to_pr_comment("x" * 100_000)
+    assert len(body) < 65_536 and body.rstrip().endswith("GitHub comment._")
+
+
 def test_nothing_to_review_on_a_clean_repo(demo):
     ra.git(demo, "add", ".")
     ra.git(demo, "-c", "user.name=Demo", "-c", "user.email=demo@example.com", "commit", "-q", "-m", "pr")

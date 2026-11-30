@@ -133,6 +133,13 @@ Reports go to `data/reviews/`. As a git pre-commit hook, put this in `.git/hooks
 C:/Users/DELL/AI_Agent/.venv/Scripts/python.exe C:/Users/DELL/AI_Agent/review_agent.py --base HEAD .
 ```
 
+**On every pull request (GitHub Action).** `.github/workflows/review.yml` reviews each PR and posts the
+report as one comment, updated on every new push; the check turns red when changes are requested.
+Setup, once: repo **Settings → Secrets and variables → Actions → New repository secret**, name
+`GEMINI_API_KEY`. Without the secret the workflow skips the review with a warning.
+Safety: it uses `pull_request` (PRs from forks get no secrets), the job may only write PR comments, `@mentions`
+in the model's text are defused, and GitHub's token is not left in `.git/config` for the PR's own tests to read.
+
 ### Stage 8 preview (LangChain)
 ```
 .venv\Scripts\python langchain_agent.py   # same tools + memory, built with LangChain's create_agent + middleware
@@ -150,7 +157,7 @@ The graph draws itself into `data/research_graph.md` (open it in VS Code's Markd
 ```
 .venv\Scripts\python -m pytest -q    # tests/ (examples/ is skipped: those repos are broken on purpose)
 ```
-78 tests, about a minute, no API calls (model behaviour is tested with a fake client): the sandbox and command
+80 tests, about a minute, no API calls (model behaviour is tested with a fake client): the sandbox and command
 allowlist, model fallback and hedging, history trimming, review checks, login and limits, per-user notes.
 Run them before every commit; `review_agent.py` then reviews the change itself.
 

@@ -289,6 +289,19 @@ def to_markdown(review: PRReview, dropped: list, repo: str, base: str, stats: st
     return "\n".join(out) + "\n"
 
 
+COMMENT_MARKER = "<!-- gemini-agent-lab-review -->"   # lets the workflow find and update its own comment
+MAX_COMMENT_CHARS = 60_000                            # GitHub refuses comments over 65,536 characters
+
+
+def to_pr_comment(markdown: str) -> str:
+    """The report as a GitHub comment. The text comes from a model that read untrusted code,
+    so it must not be able to ping people: '@name' becomes '@<zero-width space>name'."""
+    body = re.sub(r"@(?=[A-Za-z0-9])", "@​", markdown)
+    if len(body) > MAX_COMMENT_CHARS:
+        body = body[:MAX_COMMENT_CHARS] + "\n\n_…report cut to fit a GitHub comment._\n"
+    return f"{COMMENT_MARKER}\n{body}"
+
+
 def print_review(review: PRReview, dropped: list):
     verdict = "❌ CHANGES REQUESTED" if review.verdict == "request_changes" else "✅ APPROVED"
     print(f"\n{verdict} · {len(review.findings)} finding(s)\n{review.summary}\n")
@@ -350,7 +363,13 @@ async def main():
     parser.add_argument("--base", default="HEAD", help="compare against this git ref (default: HEAD)")
     parser.add_argument("--demo", action="store_true", help="review a demo PR with planted problems")
     parser.add_argument("--eval", action="store_true", help="check that the planted problems are caught")
+    parser.add_argument("--comment-file", type=Path, help="also write the report as a GitHub PR comment here")
     args = parser.parse_args()
+
+    def write_comment(markdown: str):
+        if args.comment_file:
+            args.comment_file.write_text(to_pr_comment(markdown), encoding="utf-8")
+
     try:
         root = build_demo_repo() if (args.demo or args.eval) else Path(args.repo).resolve()
         ws = Workspace(root)
@@ -360,6 +379,7 @@ async def main():
             review, dropped, diff, trace = await review_changes(ws, args.base)
         except NothingToReview as e:
             print(f"✅ {e}")
+            write_comment(f"# Code review\n\n✅ {e}\n")
             raise SystemExit(0)
         except RuntimeError as e:
             raise SystemExit(f"⚠️  {e}")
@@ -368,7 +388,9 @@ async def main():
         print(f"📊 {stats}")
         REPORTS.mkdir(parents=True, exist_ok=True)
         report = REPORTS / f"review-{datetime.now():%Y%m%d-%H%M%S}.md"
-        report.write_text(to_markdown(review, dropped, root.name, args.base, stats), encoding="utf-8")
+        markdown = to_markdown(review, dropped, root.name, args.base, stats)
+        report.write_text(markdown, encoding="utf-8")
+        write_comment(markdown)
         print(f"📝 Report: {report.relative_to(ROOT) if report.is_relative_to(ROOT) else report}")
         if args.eval:
             results = score(review, root)
