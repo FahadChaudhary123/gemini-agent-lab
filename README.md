@@ -1,5 +1,7 @@
 # AI Agent — built from scratch with Gemini
 
+[![tests](https://github.com/FahadChaudhary123/gemini-agent-lab/actions/workflows/tests.yml/badge.svg)](https://github.com/FahadChaudhary123/gemini-agent-lab/actions/workflows/tests.yml)
+
 ## Run it
 1. Put your key in `.env`: `GEMINI_API_KEY=...` (get one at https://aistudio.google.com/apikey)
 2. Start:

@@ -3,7 +3,7 @@
 #   GEMINI_API_KEY   your key
 #   APP_USERS        output of:  python auth.py export
 # Login is required automatically (HOST=0.0.0.0); documents are not shared.
-FROM python:3.13-slim
+FROM python:3.14-slim
 
 ENV PYTHONUNBUFFERED=1 PYTHONDONTWRITEBYTECODE=1 PIP_NO_CACHE_DIR=1 \
     HOST=0.0.0.0 PORT=8000

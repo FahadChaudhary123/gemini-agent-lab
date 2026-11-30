@@ -1,16 +1,28 @@
-google-genai
-python-dotenv
-httpx
-tzdata
-pydantic
-beautifulsoup4
-ddgs
-pypdf
-numpy
-langchain
-langchain-google-genai
-langgraph
-fastapi
-uvicorn
-mcp
-pytest
+# Exact versions this project is tested with (78 tests, Python 3.14).
+# To upgrade: change a version, run `python -m pytest -q`, and commit only if it passes.
+
+# Gemini and agent core
+google-genai==3.6.1
+python-dotenv==1.2.4
+httpx==0.28.1
+tzdata==2026.6
+pydantic==2.14.4
+
+# web search, pages and PDFs
+beautifulsoup4==4.15.0
+ddgs==9.16.1
+pypdf==7.1.1
+numpy==2.5.5
+
+# framework comparisons (Stage 7)
+langchain==1.5.2
+langchain-google-genai==4.5.2
+langgraph==1.2.24
+
+# web apps and MCP
+fastapi==0.165.0
+uvicorn==0.54.0
+mcp==2.3.0
+
+# tests
+pytest==9.2.0
