@@ -144,6 +144,14 @@ Type `new` to start a fresh conversation (each one is a separate `thread_id`).
 At the pause: `y` runs the plan, `n` cancels, any other text is feedback and the plan is redone.
 The graph draws itself into `data/research_graph.md` (open it in VS Code's Markdown preview).
 
+## Tests
+```
+.venv\Scripts\python -m pytest -q    # tests/ (examples/ is skipped: those repos are broken on purpose)
+```
+78 tests, about a minute, no API calls (model behaviour is tested with a fake client): the sandbox and command
+allowlist, model fallback and hedging, history trimming, review checks, login and limits, per-user notes.
+Run them before every commit; `review_agent.py` then reviews the change itself.
+
 ## Try these prompts (watch the 🔧 lines — that's the agent thinking in steps)
 - `What time is it in Karachi?`
 - `What's the weather in Lahore and Istanbul? Which is warmer, and by how much?`  ← multi-tool, multi-step
