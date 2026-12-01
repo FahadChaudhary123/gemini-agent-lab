@@ -140,6 +140,16 @@ Setup, once: repo **Settings → Secrets and variables → Actions → New repos
 Safety: it uses `pull_request` (PRs from forks get no secrets), the job may only write PR comments, `@mentions`
 in the model's text are defused, and GitHub's token is not left in `.git/config` for the PR's own tests to read.
 
+### Project: ship agent (task in, reviewed commit out)
+```
+.venv\Scripts\python ship_agent.py --demo python "The tests fail. Find and fix the bugs."
+.venv\Scripts\python ship_agent.py "Add a --version flag to review_agent.py"     # your own repo
+```
+Needs a clean git repo. It makes a branch `agent/<task>`, lets the coding agent work **without asking per edit**,
+runs the review ⇄ fix loop (same stop rules as **Fix all**), then checks for itself: tests pass, test files
+untouched, no critical/major findings. Only then it commits on the branch, and writes a PR description to
+`data/ship/`. It never pushes: you look at the commit, push, and open the PR, where CI and the AI review run again.
+
 ### Stage 8 preview (LangChain)
 ```
 .venv\Scripts\python langchain_agent.py   # same tools + memory, built with LangChain's create_agent + middleware
@@ -157,9 +167,18 @@ The graph draws itself into `data/research_graph.md` (open it in VS Code's Markd
 ```
 .venv\Scripts\python -m pytest -q    # tests/ (examples/ is skipped: those repos are broken on purpose)
 ```
-80 tests, about a minute, no API calls (model behaviour is tested with a fake client): the sandbox and command
+89 tests, about a minute, no API calls (model behaviour is tested with a fake client): the sandbox and command
 allowlist, model fallback and hedging, history trimming, review checks, login and limits, per-user notes.
 Run them before every commit; `review_agent.py` then reviews the change itself.
+
+## How to make a change
+1. Branch: `git switch -c my-change`
+2. Change the code, then check locally: `.venv\Scripts\python -m pytest -q` and `.venv\Scripts\python review_agent.py .`
+3. Commit and push the branch: `git push -u origin my-change`
+4. Open a pull request on GitHub. Two checks run on it:
+   - **tests** — the test suite on Windows and Linux
+   - **ai-review** — the AI reviewer posts its findings as a comment (needs the `GEMINI_API_KEY` repo secret)
+5. Fix what's real, push again (the comment updates), and merge when both checks are green.
 
 ## Try these prompts (watch the 🔧 lines — that's the agent thinking in steps)
 - `What time is it in Karachi?`
@@ -196,6 +215,7 @@ Run them before every commit; `review_agent.py` then reviews the change itself.
 | `dev_server.py` | Coding agent as a web app: structured events (tool steps, diffs, test counts), approvals over HTTP, one repo + lock |
 | `static/dev.html` | Code-review workbench page: timeline, diff viewer with line numbers, test-run bars, changed files, undo |
 | `review_agent.py` | Code reviewer: diff → 3 parallel read-only specialists → structured findings → verified against changed lines, policy in code |
+| `ship_agent.py` | Task → branch → coding agent (no per-edit approval) → review ⇄ fix loop → gates in code → commit; never pushes |
 | `examples/review_demo/` | A base version + a "PR" with planted problems, incl. a prompt-injection comment and a weakened test |
 | `examples/buggy_shop/` | Python backend practice repo with planted bugs (the agent works on a copy in `data/playground/`) |
 | `examples/buggy_cart_js/` | JavaScript frontend practice repo: price formatting, pluralising, HTML escaping / XSS |

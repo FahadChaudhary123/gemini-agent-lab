@@ -269,6 +269,35 @@ async def review_changes(ws: Workspace, base: str = "HEAD", wrap=None,
     return review, dropped, diff, trace
 
 
+# ── review → fix loop (shared by the web UI's "Fix all" and ship_agent.py) ──
+
+BLOCKING = {"critical", "major"}
+MAX_FIX_ROUNDS = 3
+
+
+def fix_prompt(findings) -> str:
+    items = "\n".join(f"{i}. {f.file} around line {f.line} [{f.severity}] {f.title}\n"
+                      f"   Problem: {f.explanation}\n   Suggested fix: {f.suggestion}"
+                      for i, f in enumerate(findings, 1))
+    return ("A code review found these problems in the current changes. Fix each one with the "
+            "smallest correct change, then run the tests. If one cannot be fixed without editing "
+            f"tests or without more information, say so instead of guessing.\n\n{items}")
+
+
+def fix_loop_stop(blocking: list, fixable: list, previous: int | None, round_no: int) -> str | None:
+    """A loop between two agents needs STOP RULES in code, or it can run (and bill) forever.
+    Returns why to stop, or None to ask for another round of fixes."""
+    if not blocking:
+        return "No critical or major findings left. Done."
+    if not fixable:
+        return f"{len(blocking)} finding(s) left, all in test files, which the agent may not edit. They need you."
+    if previous is not None and len(blocking) >= previous:
+        return f"No progress: {len(blocking)} blocking finding(s), {previous} before. Stopping instead of looping."
+    if round_no > MAX_FIX_ROUNDS:
+        return f"Round limit ({MAX_FIX_ROUNDS}) reached with {len(blocking)} blocking finding(s) left."
+    return None
+
+
 # ── output ────────────────────────────────────────────────────────────────
 
 ICON = {"critical": "🔴", "major": "🟠", "minor": "🟡"}

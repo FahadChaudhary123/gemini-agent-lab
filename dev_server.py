@@ -39,7 +39,8 @@ from agent import MODEL
 from async_tools import close_http
 from dev_agent import DEMOS, DevAgent, fresh_playground, git_warning
 from dev_tools import TEST_FILES, Workspace, _matches
-from review_agent import NothingToReview, build_demo_repo, review_changes
+from review_agent import (MAX_FIX_ROUNDS, BLOCKING, NothingToReview, build_demo_repo, fix_loop_stop,
+                          fix_prompt, review_changes)
 
 HOST, PORT = "127.0.0.1", 8001
 APPROVAL_TIMEOUT_SECONDS = 600   # reviewing a diff can take a while; then: rejected
@@ -300,19 +301,6 @@ def nothing_event(e: Exception) -> dict:
     return {"type": "review", "verdict": "nothing", "summary": str(e), "findings": [], "dropped": []}
 
 
-MAX_FIX_ROUNDS = 3
-BLOCKING = {"critical", "major"}
-
-
-def fix_prompt(findings) -> str:
-    items = "\n".join(f"{i}. {f.file} around line {f.line} [{f.severity}] {f.title}\n"
-                      f"   Problem: {f.explanation}\n   Suggested fix: {f.suggestion}"
-                      for i, f in enumerate(findings, 1))
-    return ("A code review found these problems in the current changes. Fix each one with the "
-            "smallest correct change, then run the tests. If one cannot be fixed without editing "
-            f"tests or without more information, say so instead of guessing.\n\n{items}")
-
-
 @app.post("/api/fix-all")
 async def fix_all():
     """review → dev agent fixes every blocking finding (you approve each edit) → review again.
@@ -345,19 +333,8 @@ async def fix_all():
                     blocking = [f for f in review.findings if f.severity in BLOCKING]
                     fixable = [f for f in blocking
                                if session.ws.allow_test_edits or not _matches(Path(f.file).name, TEST_FILES)]
-                    if not blocking:
-                        phase("No critical or major findings left. Done.")
-                        break
-                    if not fixable:
-                        phase(f"{len(blocking)} finding(s) left, all in test files, which the agent may not "
-                              "edit. They need you.")
-                        break
-                    if previous is not None and len(blocking) >= previous:
-                        phase(f"No progress: {len(blocking)} blocking finding(s), {previous} before. "
-                              "Stopping instead of looping.")
-                        break
-                    if round_no > MAX_FIX_ROUNDS:
-                        phase(f"Round limit ({MAX_FIX_ROUNDS}) reached with {len(blocking)} blocking finding(s) left.")
+                    if stop := fix_loop_stop(blocking, fixable, previous, round_no):
+                        phase(stop)
                         break
                     previous = len(blocking)
                     edits_before = len(session.ws.changes)
