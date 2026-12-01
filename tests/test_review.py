@@ -44,6 +44,25 @@ def test_findings_must_point_at_changed_lines(demo):
     assert len(dropped) == 2
 
 
+def test_missing_tests_finding_is_kept_even_though_its_file_did_not_change(demo):
+    ranges = ra.changed_ranges(ra.collect_diff(Workspace(demo), "HEAD"))
+    review = ra.PRReview(summary="s", verdict="approve", findings=[
+        finding(file="tests/test_search.py", line=1, category="tests", severity="critical"),
+        finding(file="tests/test_search.py", line=1, category="bug"),   # only 'tests' gets this pass
+    ])
+    kept, dropped = ra.verify(review, ranges)
+    assert [(f.file, f.severity) for f in kept.findings] == [("tests/test_search.py", "major")]  # capped
+    assert kept.verdict == "request_changes" and len(dropped) == 1
+
+
+def test_verdict_follows_the_verified_findings(demo):
+    ranges = ra.changed_ranges(ra.collect_diff(Workspace(demo), "HEAD"))
+    only_unverifiable = ra.PRReview(summary="s", verdict="request_changes",
+                                    findings=[finding(file="users.py", line=500)])
+    kept, dropped = ra.verify(only_unverifiable, ranges)
+    assert kept.findings == [] and kept.verdict == "approve" and len(dropped) == 1
+
+
 def test_policy_overrides_an_approve_with_a_major_finding(demo):
     ranges = ra.changed_ranges(ra.collect_diff(Workspace(demo), "HEAD"))
     major = ra.PRReview(summary="s", verdict="approve", findings=[finding(file="users.py", line=21)])

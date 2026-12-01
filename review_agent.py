@@ -50,7 +50,7 @@ from agent import MODEL
 from async_agent import make_client
 from async_tools import close_http
 from dev_agent import CompactingAgent
-from dev_tools import Workspace
+from dev_tools import TEST_FILES, Workspace, _matches
 from observability import BudgetExceeded, start_trace
 from planner_agent import ask_structured
 
@@ -194,10 +194,17 @@ def changed_ranges(diff: str) -> dict[str, list[tuple[int, int]]]:
 
 def verify(review: PRReview, ranges: dict) -> tuple[PRReview, list[tuple[Finding, str]]]:
     kept, dropped = [], []
+    code_changed = any(not _matches(Path(k).name, TEST_FILES) for k in ranges)
     for f in review.findings:
         path = f.file.replace("\\", "/").removeprefix("./").removeprefix("b/")
         file = next((k for k in ranges if k == path or k.endswith("/" + path)), None)
-        if file is None:
+        if file is None and f.category == "tests" and code_changed:
+            # "You forgot the tests" points at a file the change did NOT touch, so it can never
+            # match a changed line. (The first version dropped it: the ship agent then committed
+            # a new feature with no tests while the reviewer had said exactly that.)
+            capped = "major" if f.severity == "critical" else f.severity
+            kept.append(f.model_copy(update={"file": path, "severity": capped}))
+        elif file is None:
             dropped.append((f, "file is not part of this change"))
         elif not any(a - LINE_TOLERANCE <= f.line <= b + LINE_TOLERANCE for a, b in ranges[file]):
             dropped.append((f, f"line {f.line} is not near any changed line"))
@@ -212,8 +219,10 @@ def verify(review: PRReview, ranges: dict) -> tuple[PRReview, list[tuple[Finding
         if not any(u.file == f.file and u.category == f.category and abs(u.line - f.line) <= 1 for u in unique):
             unique.append(f)
     kept = unique
-    blocking = any(f.severity in {"critical", "major"} for f in kept)
-    verdict = "request_changes" if blocking else review.verdict
+    # The verdict follows the VERIFIED findings, both ways: "changes requested" with 0 findings
+    # left (the model's reasons were all dropped) would be a verdict nobody can act on.
+    blocking = any(f.severity in BLOCKING for f in kept)
+    verdict = "request_changes" if blocking else "approve"
     return review.model_copy(update={"findings": kept, "verdict": verdict}), dropped
 
 

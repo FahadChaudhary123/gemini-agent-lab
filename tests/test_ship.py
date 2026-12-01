@@ -1,7 +1,9 @@
 """ship_agent.py without a model: refusing to start, branch names, PR links, loop stop rules."""
 
+import asyncio
 import shutil
 import subprocess
+from types import SimpleNamespace
 
 import pytest
 
@@ -58,6 +60,76 @@ def test_clean_repo_returns_the_starting_branch(repo):
 def test_pull_request_link(repo, remote, expected):
     subprocess.run(["git", "remote", "add", "origin", remote], cwd=repo, check=True)
     assert sa.compare_url(repo, "agent/x", "main") == expected
+
+
+# ── the whole ship() run, with a fake dev agent and a fake reviewer (no model) ──
+
+@pytest.fixture
+def py_repo(repo):
+    (repo / "test_app.py").write_text("from app import X\n\ndef test_x():\n    assert X >= 1\n")
+    subprocess.run(["git", "add", "."], cwd=repo, check=True)
+    subprocess.run(["git", "-c", "user.name=T", "-c", "user.email=t@example.com", "commit", "-q", "-m", "tests"],
+                   cwd=repo, check=True)
+    return repo
+
+
+def fake_agents(monkeypatch, tmp_path, edit=("X = 1", "X = 2"), findings=()):
+    class FakeDev:
+        def __init__(self, ws, auto_approve=False):
+            self.ws, self.last_trace = ws, SimpleNamespace(status="done")
+
+        async def run(self, task):
+            if edit:
+                self.ws.edit_file("app.py", *edit)
+            return "done"
+
+        def stats(self):
+            return ""
+
+    async def fake_review(ws, base="HEAD", wrap=None, on_event=None):
+        review = ra.PRReview(summary="s", verdict="approve", findings=list(findings))
+        return review, [], "diff", SimpleNamespace(one_line=lambda: "")
+
+    monkeypatch.setattr(sa, "DevAgent", FakeDev)
+    monkeypatch.setattr(sa, "review_changes", fake_review)
+    monkeypatch.setattr(sa, "SHIP_DIR", tmp_path / "ship")
+
+
+def head(repo):
+    return subprocess.run(["git", "rev-parse", "HEAD"], cwd=repo, capture_output=True, text=True).stdout
+
+
+def test_ship_commits_only_when_every_gate_passes(py_repo, monkeypatch, tmp_path):
+    fake_agents(monkeypatch, tmp_path)
+    before = head(py_repo)
+    assert asyncio.run(sa.ship(py_repo, "bump X", "agent/bump", None)) is True
+    assert head(py_repo) != before
+    assert sa.git(py_repo, "branch", "--show-current").stdout.strip() == "agent/bump"
+    assert sa.git(py_repo, "status", "--porcelain").stdout == ""
+    assert (tmp_path / "ship" / "agent-bump.md").exists()
+
+
+def test_dry_run_does_everything_but_commit(py_repo, monkeypatch, tmp_path):
+    fake_agents(monkeypatch, tmp_path)
+    before = head(py_repo)
+    assert asyncio.run(sa.ship(py_repo, "bump X", "agent/bump", None, dry_run=True)) is True
+    assert head(py_repo) == before and "app.py" in sa.git(py_repo, "status", "--porcelain").stdout
+
+
+MISSING_TESTS = ra.Finding(severity="major", category="tests", file="test_app.py", line=1, title="no tests",
+                           explanation="e", suggestion="s")
+
+
+@pytest.mark.parametrize("edit, findings", [
+    (("X = 1", "X = 0"), ()),                  # the change breaks the test
+    (None, ()),                                # the agent changed nothing
+    (("X = 1", "X = 2"), (MISSING_TESTS,)),    # a blocking finding only a human can fix (test file)
+], ids=["tests-fail", "no-change", "blocking-finding"])
+def test_ship_does_not_commit_when_a_gate_fails(py_repo, monkeypatch, tmp_path, edit, findings):
+    fake_agents(monkeypatch, tmp_path, edit=edit, findings=findings)
+    before = head(py_repo)
+    assert asyncio.run(sa.ship(py_repo, "bump X", "agent/bump", None)) is False
+    assert head(py_repo) == before
 
 
 def finding(severity="major", file="app.py"):

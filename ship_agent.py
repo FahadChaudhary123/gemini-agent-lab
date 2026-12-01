@@ -155,7 +155,8 @@ async def ship(root: Path, task: str, branch: str, demo: str | None, dry_run: bo
         return False
 
     if dry_run:
-        print(f"\n🔍 Dry-run mode ({elapsed}). Would commit the following files on {branch}:")
+        print(f"\n🔍 Dry-run mode ({elapsed}). Nothing committed; the changes are left uncommitted on "
+              f"{branch}. Would commit:")
         for c in changed:
             print(f"   {c}")
         url = compare_url(root, branch, start)
