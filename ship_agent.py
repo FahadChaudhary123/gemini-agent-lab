@@ -82,7 +82,7 @@ def compare_url(root: Path, branch: str, start: str) -> str:
     return f"https://github.com/{m.group(1)}/compare/{start}...{branch}?expand=1" if m else ""
 
 
-async def ship(root: Path, task: str, branch: str, demo: str | None) -> bool:
+async def ship(root: Path, task: str, branch: str, demo: str | None, dry_run: bool = False) -> bool:
     t0 = time.perf_counter()
     start = preflight(root, branch)
     run_git(root, "switch", "-q", "-c", branch)
@@ -154,6 +154,15 @@ async def ship(root: Path, task: str, branch: str, demo: str | None) -> bool:
               f"   Notes: {pr_file.relative_to(ROOT) if pr_file.is_relative_to(ROOT) else pr_file}")
         return False
 
+    if dry_run:
+        print(f"\n🔍 Dry-run mode ({elapsed}). Would commit the following files on {branch}:")
+        for c in changed:
+            print(f"   {c}")
+        url = compare_url(root, branch, start)
+        print(f"\n   PR description: {pr_file.relative_to(ROOT) if pr_file.is_relative_to(ROOT) else pr_file}"
+              + (f"\n   PR URL: {url}" if url else ""))
+        return True
+
     run_git(root, "add", "--", *changed)       # only what the agent changed, never `add -A`
     author = [] if git(root, "config", "user.email").stdout.strip() else FALLBACK_AUTHOR
     message = (f"{task}\n\nMade by ship_agent.py: dev agent + AI review ({review.verdict}, "
@@ -175,11 +184,12 @@ async def main():
     parser.add_argument("repo", nargs="?", default=".")
     parser.add_argument("--branch", help="branch name (default: agent/<task>)")
     parser.add_argument("--demo", choices=DEMOS, help="work on a fresh copy of a demo repo")
+    parser.add_argument("--dry-run", action="store_true", help="do everything except commit, and print files that would be committed")
     args = parser.parse_args()
     root = fresh_playground(args.demo) if args.demo else Path(args.repo).resolve()
     branch = args.branch or f"agent/{slug(args.task)}"
     try:
-        ok = await ship(root, args.task, branch, args.demo)
+        ok = await ship(root, args.task, branch, args.demo, dry_run=args.dry_run)
     finally:
         await close_http()
     raise SystemExit(0 if ok else 1)

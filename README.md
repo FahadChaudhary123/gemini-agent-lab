@@ -143,12 +143,14 @@ in the model's text are defused, and GitHub's token is not left in `.git/config`
 ### Project: ship agent (task in, reviewed commit out)
 ```
 .venv\Scripts\python ship_agent.py --demo python "The tests fail. Find and fix the bugs."
+.venv\Scripts\python ship_agent.py --dry-run "Add a --version flag to review_agent.py"  # dry-run mode
 .venv\Scripts\python ship_agent.py "Add a --version flag to review_agent.py"     # your own repo
 ```
 Needs a clean git repo. It makes a branch `agent/<task>`, lets the coding agent work **without asking per edit**,
 runs the review ⇄ fix loop (same stop rules as **Fix all**), then checks for itself: tests pass, test files
 untouched, no critical/major findings. Only then it commits on the branch, and writes a PR description to
-`data/ship/`. It never pushes: you look at the commit, push, and open the PR, where CI and the AI review run again.
+`data/ship/`. Use `--dry-run` to perform all steps without committing, printing which files would be committed.
+It never pushes: you look at the commit, push, and open the PR, where CI and the AI review run again.
 
 ### Stage 8 preview (LangChain)
 ```
