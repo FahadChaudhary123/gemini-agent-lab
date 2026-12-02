@@ -31,6 +31,19 @@ def test_branch_names_are_safe():
     assert len(sa.slug("word " * 50)) <= 40
 
 
+@pytest.mark.parametrize("task, title", [
+    ("Fix the login bug", "Fix the login bug"),
+    ("Add a --dry-run flag to ship_agent.py: do everything as usual but do not commit.",
+     "Add a --dry-run flag to ship_agent.py"),               # '.py' is not a sentence end
+    ("Fix it. Then also tidy the README.", "Fix it"),
+    ("word " * 30, ("word " * 14).strip() + "…"),           # cut at a word, <= 72 chars
+    ("   ", "Agent change"),
+])
+def test_commit_titles_are_short(task, title):
+    assert sa.commit_title(task) == title
+    assert len(sa.commit_title(task)) <= sa.MAX_TITLE_CHARS
+
+
 def test_refuses_a_dirty_repo(repo):
     (repo / "app.py").write_text("X = 2\n")
     with pytest.raises(SystemExit, match="uncommitted"):
@@ -79,7 +92,7 @@ def fake_agents(monkeypatch, tmp_path, edit=("X = 1", "X = 2"), findings=()):
             self.ws, self.last_trace = ws, SimpleNamespace(status="done")
 
         async def run(self, task):
-            if edit:
+            if edit and not self.ws.changes:      # first call only: later prompts change nothing
                 self.ws.edit_file("app.py", *edit)
             return "done"
 
@@ -107,6 +120,39 @@ def test_ship_commits_only_when_every_gate_passes(py_repo, monkeypatch, tmp_path
     assert sa.git(py_repo, "branch", "--show-current").stdout.strip() == "agent/bump"
     assert sa.git(py_repo, "status", "--porcelain").stdout == ""
     assert (tmp_path / "ship" / "agent-bump.md").exists()
+
+
+def test_long_task_becomes_short_title_with_the_task_in_the_body(py_repo, monkeypatch, tmp_path):
+    fake_agents(monkeypatch, tmp_path)
+    task = "Bump X to two: the cart needs it. Keep everything else exactly as it is, please."
+    assert asyncio.run(sa.ship(py_repo, task, "agent/bump", None)) is True
+    title, body = sa.git(py_repo, "log", "-1", "--format=%s%n%b").stdout.split("\n", 1)
+    assert title == "Bump X to two" and f"Task: {task}" in body
+
+
+def test_a_failing_full_suite_goes_back_to_the_agent_once(py_repo, monkeypatch, tmp_path):
+    prompts = []
+
+    class BreaksThenFixes:
+        def __init__(self, ws, auto_approve=False):
+            self.ws, self.last_trace = ws, SimpleNamespace(status="done", total_tokens=10)
+
+        async def run(self, task):
+            prompts.append(task)
+            if len(prompts) == 1:
+                self.ws.edit_file("app.py", "X = 1", "X = 0")      # breaks test_app.py
+            elif task.startswith(sa.FULL_SUITE_FIX):
+                self.ws.edit_file("app.py", "X = 0", "X = 3")      # fixes it
+            return "done"
+
+        def stats(self):
+            return ""
+
+    fake_agents(monkeypatch, tmp_path)
+    monkeypatch.setattr(sa, "DevAgent", BreaksThenFixes)
+    assert asyncio.run(sa.ship(py_repo, "change X", "agent/x", None)) is True
+    assert len(prompts) == 2 and "Do NOT run the whole test suite" in prompts[0]
+    assert "X = 3" in (py_repo / "app.py").read_text()
 
 
 def test_dry_run_does_everything_but_commit(py_repo, monkeypatch, tmp_path):

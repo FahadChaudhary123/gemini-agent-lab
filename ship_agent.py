@@ -38,12 +38,38 @@ ROOT = Path(__file__).parent
 SHIP_DIR = ROOT / "data" / "ship"    # PR descriptions (data/ is not committed)
 FALLBACK_AUTHOR = ["-c", "user.name=ship-agent", "-c", "user.email=ship-agent@localhost"]
 
-TASK_PREFIX = ("Do this task in the repository. Keep the change small and focused, follow the "
-               "existing style, and run the tests before you finish. Task: ")
+# Cost lesson: every model call re-sends the whole history (~12k tokens here), so cost is
+# CALLS x HISTORY. A 15-line change took 30 calls / 310k tokens because the model asked for
+# one tool per turn: 12 separate reads and searches, then 5 separate edit turns. (My first
+# guess, long test output, was wrong: the trace showed it.) So: batch, and skip the full suite,
+# which the ship process runs itself.
+TASK_PREFIX = ("Do this task in the repository. Keep the change small and focused and follow the "
+               "existing style.\n"
+               "Work in FEW turns, because every turn costs the whole conversation again:\n"
+               "- Ask for ALL the files and searches you need in ONE turn (several tool calls in one "
+               "reply run in parallel). Read whole small files instead of many slices.\n"
+               "- Then make ALL your edits in one turn, as several edit_file calls in the same reply.\n"
+               "- While you work, run ONLY the test files related to your change (for example "
+               "`pytest -q tests/test_x.py`). Do NOT run the whole test suite: this overrides the "
+               "usual rule, because the full suite runs automatically after you finish and any "
+               "failure is sent back to you.\n"
+               "Task: ")
+FULL_SUITE_FIX = ("The full test suite fails after your change. Fix the code (not the tests), then "
+                  "re-run only the failing test files. Last lines of the output:\n\n")
+MAX_TITLE_CHARS = 72
 
 
 def slug(text: str) -> str:
     return re.sub(r"[^a-z0-9]+", "-", text.lower()).strip("-")[:40].rstrip("-") or "task"
+
+
+def commit_title(task: str) -> str:
+    """Git convention: a short first line (<= 72 chars), the details in the body.
+    The first run used the whole task as the title: 230 characters."""
+    first = re.split(r"(?<=[.!?:;])\s+|\n", task.strip(), maxsplit=1)[0].rstrip(".:;! ")
+    if len(first) > MAX_TITLE_CHARS:
+        first = first[:MAX_TITLE_CHARS - 1].rsplit(" ", 1)[0].rstrip(",;: ") + "…"
+    return first or "Agent change"
 
 
 def say(text: str):
@@ -93,12 +119,30 @@ async def ship(root: Path, task: str, branch: str, demo: str | None, dry_run: bo
     dev = DevAgent(ws, auto_approve=True)     # safe only because of the box (see lesson 1)
     tests_cmd = test_command(ws, demo)
 
+    tokens = 0
+
+    async def work(prompt: str) -> str:
+        nonlocal tokens
+        reply = await dev.run(prompt)
+        tokens += getattr(dev.last_trace, "total_tokens", 0)
+        return reply
+
     say("1. Dev agent works on the task")
-    answer = await dev.run(TASK_PREFIX + task)
+    answer = await work(TASK_PREFIX + task)
     print(f"\nAgent: {answer}\n📊 {dev.stats()}")
     finished = dev.last_trace.status == "done"
 
-    say("2. Review ⇄ fix loop")
+    if ws.changes:
+        say(f"2. Full test suite, once: {tests_cmd}")
+        result = await ws.run_command(tests_cmd)
+        if "exit code: 0" in result:
+            print("   ✅ passes")
+        else:
+            print("   ❌ fails: sending the output back to the agent (one attempt)")
+            answer = await work(FULL_SUITE_FIX + result[-3000:])
+            print(f"   Agent: {answer}")
+
+    say("3. Review ⇄ fix loop")
     review, dropped, previous, round_no = None, [], None, 0
     while ws.changes:
         round_no += 1
@@ -106,6 +150,7 @@ async def ship(root: Path, task: str, branch: str, demo: str | None, dry_run: bo
             review, dropped, _, trace = await review_changes(ws, "HEAD")
         except NothingToReview:
             break
+        tokens += getattr(trace, "total_tokens", 0)
         print(f"   round {round_no}: {review.verdict} · {len(review.findings)} finding(s) · {trace.one_line()}")
         for f in review.findings:
             print(f"     {f.severity:8} {f.file}:{f.line}  {f.title}")
@@ -116,13 +161,13 @@ async def ship(root: Path, task: str, branch: str, demo: str | None, dry_run: bo
             break
         previous, edits_before = len(blocking), len(ws.changes)
         print(f"   asking the dev agent to fix {len(fixable)} finding(s)…")
-        answer = await dev.run(fix_prompt(fixable))
+        answer = await work(fix_prompt(fixable))
         print(f"   Agent: {answer}")
         if len(ws.changes) == edits_before:
             print("   The agent made no changes this round. Stopping.")
             break
 
-    say(f"3. Our own checks (we don't take the agent's word): {tests_cmd}")
+    say(f"4. Our own checks (we don't take the agent's word): {tests_cmd}")
     result = await ws.run_command(tests_cmd)
     summary = next((l for l in reversed(result.splitlines()) if l.strip()), "")
     changed = sorted({ws.rel(p) for p, _ in ws.changes})
@@ -144,7 +189,7 @@ async def ship(root: Path, task: str, branch: str, demo: str | None, dry_run: bo
                        f"## Checks\n" + "\n".join(f"- {'✅' if ok else '❌'} {n}" for n, ok in gates.items())
                        + f"\n\nChanged: {', '.join(f'`{c}`' for c in changed) or 'nothing'}\n\n"
                        f"---\n{review_md.replace('# Code review', '### AI review', 1)}", encoding="utf-8")
-    elapsed = f"{time.perf_counter() - t0:.0f}s"
+    elapsed = f"{time.perf_counter() - t0:.0f}s, {tokens:,} tokens"
 
     if not all(gates.values()):
         print(f"\n❌ Not committed ({elapsed}). The changes are left on {branch} for you to look at:\n"
@@ -166,7 +211,9 @@ async def ship(root: Path, task: str, branch: str, demo: str | None, dry_run: bo
 
     run_git(root, "add", "--", *changed)       # only what the agent changed, never `add -A`
     author = [] if git(root, "config", "user.email").stdout.strip() else FALLBACK_AUTHOR
-    message = (f"{task}\n\nMade by ship_agent.py: dev agent + AI review ({review.verdict}, "
+    title = commit_title(task)
+    body = "" if title == task.strip() else f"Task: {task.strip()}\n\n"
+    message = (f"{title}\n\n{body}Made by ship_agent.py: dev agent + AI review ({review.verdict}, "
                f"{len(review.findings)} finding(s)), tests: {summary[:80]}")
     run_git(root, *author, "commit", "-q", "-m", message)
     sha = run_git(root, "rev-parse", "--short", "HEAD")
