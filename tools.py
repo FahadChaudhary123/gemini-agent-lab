@@ -26,21 +26,38 @@ from zoneinfo import ZoneInfo
 
 import httpx
 
-NOTES_FILE = Path(__file__).parent / "data" / "notes.md"  # the single-user default
+from paths import DATA_DIR
+
+NOTES_FILE = DATA_DIR / "notes.md"  # the single-user default
 
 # MULTI-USER: with several users, one shared notes file would let user A read user
 # B's notes. The web server sets the CURRENT user's file per request; a ContextVar
 # keeps concurrent requests apart (and asyncio.to_thread copies it into the thread).
-_notes_file: ContextVar[Path] = ContextVar("notes_file", default=NOTES_FILE)
+_notes_file: ContextVar = ContextVar("notes_file", default=NOTES_FILE)
 
 
-def notes_path() -> Path:
+class StoreNotes:
+    """Notes kept in the shared store (store.py) instead of a file: on Vercel the disk is
+    temporary and every request may run in another instance, so a file would vanish."""
+
+    def __init__(self, store, key: str):
+        self.store, self.key = store, key
+
+    def append(self, line: str):
+        self.store.append(self.key, line)
+
+    def read(self) -> str:
+        return self.store.get(self.key) or ""
+
+
+def notes_path():
+    """The current notes target: a file Path, or a StoreNotes."""
     return _notes_file.get()
 
 
 @contextmanager
-def notes_for(path: Path):
-    """with notes_for(data/notes/alice.md): save_note/read_notes use that file."""
+def notes_for(path):
+    """with notes_for(data/notes/alice.md) or notes_for(StoreNotes(...)): save_note/read_notes use it."""
     token = _notes_file.set(path)
     try:
         yield
@@ -111,20 +128,25 @@ def get_weather(city: str) -> str:
 
 def save_note(text: str) -> str:
     """Append a note to the notes file, so it survives restarts (long-term memory)."""
-    path = notes_path()
-    path.parent.mkdir(parents=True, exist_ok=True)
-    stamp = datetime.now().strftime("%Y-%m-%d %H:%M")
-    with path.open("a", encoding="utf-8") as f:
-        f.write(f"- [{stamp}] {text}\n")
+    target = notes_path()
+    line = f"- [{datetime.now().strftime('%Y-%m-%d %H:%M')}] {text}\n"
+    if isinstance(target, StoreNotes):
+        target.append(line)
+        return "Note saved."
+    target.parent.mkdir(parents=True, exist_ok=True)
+    with target.open("a", encoding="utf-8") as f:
+        f.write(line)
     return "Note saved."
 
 
 def read_notes() -> str:
     """Read all saved notes."""
-    path = notes_path()
-    if not path.exists():
+    target = notes_path()
+    if isinstance(target, StoreNotes):
+        return target.read() or "No notes yet."
+    if not target.exists():
         return "No notes yet."
-    return path.read_text(encoding="utf-8") or "No notes yet."
+    return target.read_text(encoding="utf-8") or "No notes yet."
 
 
 # ---------------------------------------------------------------------------

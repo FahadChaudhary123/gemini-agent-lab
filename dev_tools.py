@@ -36,6 +36,8 @@ import sys
 import threading
 from pathlib import Path
 
+from lessons import LESSONS_DIR
+
 MAX_LIST = 300               # files listed per call
 MAX_MATCHES = 60             # grep matches per call
 MAX_READ_LINES = 400         # lines per read_file call
@@ -209,6 +211,9 @@ class Workspace:
 
     # ── change ───────────────────────────────────────────────────────────
     def _check_writable(self, p: Path):
+        if p.resolve().is_relative_to(LESSONS_DIR.resolve()):
+            raise PermissionError("that is the agent's memory. It is written by the program from review "
+                                  "findings, never by the agent itself.")
         if not self.allow_test_edits and _matches(p.name, TEST_FILES):
             raise PermissionError(
                 f"'{p.name}' is a test file. Tests are the specification: fix the CODE, not the "

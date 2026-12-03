@@ -31,6 +31,7 @@ from agent import MODEL
 from async_tools import close_http
 from dev_agent import DEMOS, DevAgent, fresh_playground, test_file_hashes
 from dev_tools import TEST_FILES, Workspace, _matches
+from lessons import add_lessons
 from review_agent import (BLOCKING, NothingToReview, fix_loop_stop, fix_prompt, git, review_changes,
                           to_markdown)
 
@@ -56,6 +57,11 @@ TASK_PREFIX = ("Do this task in the repository. Keep the change small and focuse
                "Task: ")
 FULL_SUITE_FIX = ("The full test suite fails after your change. Fix the code (not the tests), then "
                   "re-run only the failing test files. Last lines of the output:\n\n")
+FIX_CONTEXT = ("You are fixing a change that is already in this repository (the diff below shows it; "
+               "the files on disk already contain it). Make the smallest correct fix. Read only "
+               "what you need, batch your reads and your edits in one turn each, and run only the "
+               "related test files, never the whole suite.\n\n")
+MAX_FIX_DIFF_CHARS = 12_000
 MAX_TITLE_CHARS = 72
 
 
@@ -127,6 +133,20 @@ async def ship(root: Path, task: str, branch: str, demo: str | None, dry_run: bo
         tokens += getattr(dev.last_trace, "total_tokens", 0)
         return reply
 
+    async def fix(problem: str) -> str:
+        """A FRESH agent for each fix: it gets the task, the diff so far and the problem, not
+        the first agent's whole history (~12k tokens re-sent on every call). A fix through
+        the old conversation cost ~105k tokens in the measured run."""
+        nonlocal tokens
+        fixer = DevAgent(ws, auto_approve=True)          # same workspace: same changes, same undo log
+        diff = ws.changed_files_diff()
+        if len(diff) > MAX_FIX_DIFF_CHARS:
+            diff = diff[:MAX_FIX_DIFF_CHARS] + "\n... [diff cut: read the files you need]\n"
+        reply = await fixer.run(FIX_CONTEXT + f"Original task: {task}\n\nThe change so far:\n{diff}\n\n"
+                                + problem)
+        tokens += getattr(fixer.last_trace, "total_tokens", 0)
+        return reply
+
     say("1. Dev agent works on the task")
     answer = await work(TASK_PREFIX + task)
     print(f"\nAgent: {answer}\n📊 {dev.stats()}")
@@ -139,7 +159,7 @@ async def ship(root: Path, task: str, branch: str, demo: str | None, dry_run: bo
             print("   ✅ passes")
         else:
             print("   ❌ fails: sending the output back to the agent (one attempt)")
-            answer = await work(FULL_SUITE_FIX + result[-3000:])
+            answer = await fix(FULL_SUITE_FIX + result[-3000:])
             print(f"   Agent: {answer}")
 
     say("3. Review ⇄ fix loop")
@@ -155,13 +175,15 @@ async def ship(root: Path, task: str, branch: str, demo: str | None, dry_run: bo
         for f in review.findings:
             print(f"     {f.severity:8} {f.file}:{f.line}  {f.title}")
         blocking = [f for f in review.findings if f.severity in BLOCKING]
+        for line in add_lessons(root, blocking):   # even if fixed below: next time, avoid it up front
+            print(f"   📝 remembered for next time: {line[2:]}")
         fixable = [f for f in blocking if not _matches(Path(f.file).name, TEST_FILES)]
         if stop := fix_loop_stop(blocking, fixable, previous, round_no):
             print(f"   {stop}")
             break
         previous, edits_before = len(blocking), len(ws.changes)
         print(f"   asking the dev agent to fix {len(fixable)} finding(s)…")
-        answer = await work(fix_prompt(fixable))
+        answer = await fix(fix_prompt(fixable))
         print(f"   Agent: {answer}")
         if len(ws.changes) == edits_before:
             print("   The agent made no changes this round. Stopping.")

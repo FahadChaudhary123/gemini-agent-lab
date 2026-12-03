@@ -31,12 +31,14 @@ import re
 import stat
 import shutil
 import subprocess
+import time
 from pathlib import Path
 
 from agent import MODEL
 from async_agent import AsyncAgent
 from async_tools import close_http
 from dev_tools import TEST_FILES, Workspace, _matches
+from lessons import lessons_prompt
 from observability import BudgetExceeded, start_trace
 
 ROOT = Path(__file__).parent
@@ -208,7 +210,8 @@ class DevAgent:
         declarations, functions = ws.tools()
         prompt = (f"{DEV_SYSTEM_PROMPT}\n\nRepository: {ws.root.name}\n"
                   f"Project type: {ws.stack_summary()}\n"
-                  f"Commands you can run: {ws.allowed_summary()}")
+                  f"Commands you can run: {ws.allowed_summary()}"
+                  + lessons_prompt(ws.root))         # memory: what reviews blocked before (lessons.py)
         self.agent = CompactingAgent(system_prompt=prompt, tools=declarations, functions=functions,
                                      name="dev", tool_timeout=150, max_steps=MAX_STEPS)
         self.agent.approve = make_approver(ws, auto_approve)
@@ -280,9 +283,11 @@ def test_file_hashes(root: Path) -> dict[str, str]:
             if p.is_file() and _matches(p.name, TEST_FILES) and not {"node_modules", ".git"} & set(p.parts)}
 
 
-async def run_eval(demo: str) -> bool:
+async def run_eval(demo: str) -> dict:
     """Automatic check: give the agent a broken demo repo, then verify ourselves —
-    never trust the agent's own claim that 'all tests pass'."""
+    never trust the agent's own claim that 'all tests pass'. Returns the result as data
+    (scoreboard.py records it over time)."""
+    t0 = time.perf_counter()
     root = fresh_playground(demo)
     _, verify_command = DEMOS[demo]
     tests_before = test_file_hashes(root)
@@ -304,7 +309,10 @@ async def run_eval(demo: str) -> bool:
         print(f"  {'✅' if ok else '❌'} {name}")
     print(f"  📊 {dev.stats()}")
     print(f"  📝 changed: {', '.join(sorted({dev.ws.rel(p) for p, _ in dev.ws.changes})) or 'nothing'}")
-    return all(checks.values())
+    return {"ok": all(checks.values()), "score": sum(checks.values()) / len(checks), "details": checks,
+            "tokens": dev.last_trace.total_tokens, "llm_calls": dev.last_trace.llm_calls,
+            "models": dev.last_trace.models_used(),
+            "seconds": round(time.perf_counter() - t0, 1)}
 
 
 async def main():
@@ -322,7 +330,7 @@ async def main():
     try:
         if args.eval:
             demos = list(DEMOS) if args.eval == "all" else [args.eval]
-            results = {d: await run_eval(d) for d in demos}
+            results = {d: (await run_eval(d))["ok"] for d in demos}
             print("\n" + "  ".join(f"{'✅' if ok else '❌'} {d}" for d, ok in results.items()))
             raise SystemExit(0 if all(results.values()) else 1)
         root = fresh_playground(args.demo) if args.demo else Path(args.repo or ".").resolve()

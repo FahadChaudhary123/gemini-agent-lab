@@ -1,0 +1,22 @@
+# Never upload secrets or private data
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+data/
+documents/
+
+# Not needed online
+.venv/
+.git/
+.github/
+__pycache__/
+.pytest_cache/
+tests/
+examples/
+node_modules/
+Dockerfile
+.dockerignore
+# the full list (LangChain, LangGraph, MCP...) is for local use; api/requirements.txt is the server's
+/requirements.txt

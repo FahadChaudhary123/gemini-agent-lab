@@ -21,7 +21,9 @@ Lessons:
      stolen password) can't spend your whole quota.
   6. SESSIONS. After login the browser gets a random token in an HttpOnly cookie
      (JavaScript can't read it, so an XSS bug can't steal it); the server keeps
-     token → user, and forgets it on logout or after SESSION_HOURS.
+     hash(token) → user, and forgets it on logout or after SESSION_HOURS.
+  7. SHARED STATE. Logins, lockouts and counters live in a Store (store.py), so on
+     Vercel, where every request may hit a different instance, they still hold.
 """
 
 import getpass
@@ -33,12 +35,14 @@ import re
 import secrets
 import sys
 import time
-from collections import defaultdict, deque
 from datetime import date
 from pathlib import Path
 
+from paths import DATA_DIR
+from store import Store, make_store
+
 ROOT = Path(__file__).parent
-USERS_FILE = Path(os.getenv("USERS_FILE", ROOT / "data" / "users.json"))
+USERS_FILE = Path(os.getenv("USERS_FILE", DATA_DIR / "users.json"))
 USERNAME = re.compile(r"^[a-z0-9_-]{3,32}$")  # also used as a FILE NAME (notes) → strict
 MIN_PASSWORD_CHARS = 10
 SCRYPT = {"n": 2**14, "r": 8, "p": 1, "dklen": 32}   # ~50 ms and 16 MB per check
@@ -92,10 +96,13 @@ class Users:
 
 # ── brute-force protection ────────────────────────────────────────────────
 
+# All three below keep their state in a Store (store.py): memory on your computer, Redis
+# online, so every server instance sees the same logins, lockouts and counters. Every key
+# has an expiry, which is also the cleanup: nothing piles up.
+
 class LoginGuard:
-    def __init__(self):
-        self.failures: dict[str, deque] = defaultdict(deque)   # key → failure times
-        self.locked_until: dict[str, float] = {}
+    def __init__(self, store: Store | None = None):
+        self.store = store or make_store()
 
     def _keys(self, name: str, ip: str) -> list[str]:
         return [f"user:{name}", f"ip:{ip}"]
@@ -103,86 +110,68 @@ class LoginGuard:
     def locked(self, name: str, ip: str) -> float:
         """Seconds until a login may be tried again (0 = not locked)."""
         now = time.time()
-        return max([self.locked_until.get(k, 0) - now for k in self._keys(name, ip)] + [0])
+        until = [float(self.store.get(f"lock:{k}") or 0) for k in self._keys(name, ip)]
+        return max([t - now for t in until] + [0])
 
     def failed(self, name: str, ip: str):
-        now = time.time()
-        # Drop finished lockouts, so random usernames from an attacker don't pile up.
-        self.locked_until = {k: t for k, t in self.locked_until.items() if t > now}
         for k in self._keys(name, ip):
-            q = self.failures[k]
-            q.append(now)
-            while q and q[0] < now - FAILURE_WINDOW_SECONDS:
-                q.popleft()
-            if len(q) >= MAX_FAILURES:
-                self.locked_until[k] = now + LOCKOUT_SECONDS
-                q.clear()
+            # The counter lives FAILURE_WINDOW_SECONDS from the first failure, then expires.
+            if self.store.incr(f"fails:{k}", 1, ttl=FAILURE_WINDOW_SECONDS) >= MAX_FAILURES:
+                self.store.set(f"lock:{k}", str(time.time() + LOCKOUT_SECONDS), ttl=LOCKOUT_SECONDS)
+                self.store.delete(f"fails:{k}")
 
     def succeeded(self, name: str, ip: str):
-        for k in self._keys(name, ip):
-            self.failures.pop(k, None)
+        self.store.delete(*(f"fails:{k}" for k in self._keys(name, ip)))
 
 
 # ── login sessions ────────────────────────────────────────────────────────
 
+def _token_key(token: str) -> str:
+    # Store a HASH of the token, not the token: a leaked copy of the store has no live logins.
+    return "login:" + hashlib.sha256(token.encode()).hexdigest()
+
+
 class Sessions:
-    def __init__(self):
-        self.tokens: dict[str, tuple[str, float]] = {}  # token → (user, expires)
+    def __init__(self, store: Store | None = None):
+        self.store = store or make_store()
 
     def create(self, user: str) -> str:
-        now = time.time()
-        # Forget expired logins here; otherwise a long-running server keeps every
-        # token it ever issued in memory.
-        self.tokens = {t: v for t, v in self.tokens.items() if v[1] > now}
         token = secrets.token_urlsafe(32)  # 256 random bits: unguessable
-        self.tokens[token] = (user, now + SESSION_HOURS * 3600)
+        self.store.set(_token_key(token), user, ttl=int(SESSION_HOURS * 3600))  # expiry = logout
         return token
 
     def user(self, token: str | None) -> str | None:
-        entry = self.tokens.get(token or "")
-        if not entry:
-            return None
-        user, expires = entry
-        if expires < time.time():
-            del self.tokens[token]
-            return None
-        return user
+        return self.store.get(_token_key(token)) if token else None
 
     def end(self, token: str | None):
-        self.tokens.pop(token or "", None)
+        if token:
+            self.store.delete(_token_key(token))
 
 
 # ── usage limits ──────────────────────────────────────────────────────────
 
 class Limits:
-    def __init__(self, per_minute: int = REQUESTS_PER_MINUTE, daily_tokens: int = DAILY_TOKENS_PER_USER):
+    def __init__(self, per_minute: int = REQUESTS_PER_MINUTE, daily_tokens: int = DAILY_TOKENS_PER_USER,
+                 store: Store | None = None, clock=time.time):
         self.per_minute, self.daily_tokens = per_minute, daily_tokens
-        self.recent: dict[str, deque] = defaultdict(deque)
-        self.tokens: dict[tuple[str, date], int] = defaultdict(int)
+        self.store = store or make_store()
+        self.clock = clock
 
     def check(self, user: str) -> str | None:
         """None = allowed (and counted); otherwise the reason it is not."""
-        now = time.time()
-        q = self.recent[user]
-        while q and q[0] < now - 60:
-            q.popleft()
-        if len(q) >= self.per_minute:
-            return f"Too many messages: the limit is {self.per_minute} per minute. Try again in a moment."
         used = self.used_today(user)
         if used >= self.daily_tokens:
             return f"Daily limit reached ({used:,} of {self.daily_tokens:,} tokens). It resets tomorrow."
-        q.append(now)
+        # One counter per user per clock minute; Redis counts atomically across instances.
+        if self.store.incr(f"rpm:{user}:{int(self.clock() // 60)}", 1, ttl=120) > self.per_minute:
+            return f"Too many messages: the limit is {self.per_minute} per minute. Try again in a moment."
         return None
 
     def add_tokens(self, user: str, n: int):
-        today = date.today()
-        for key in [k for k in self.tokens if k[1] != today]:
-            del self.tokens[key]  # yesterday's counters are no longer needed
-        self.tokens[(user, today)] += n
+        self.store.incr(f"tokens:{user}:{date.today().isoformat()}", n, ttl=2 * 86400)
 
     def used_today(self, user: str) -> int:
-        # .get, not [..]: READING a defaultdict with [..] silently ADDS an entry.
-        return self.tokens.get((user, date.today()), 0)
+        return int(self.store.get(f"tokens:{user}:{date.today().isoformat()}") or 0)
 
 
 # ── CLI ───────────────────────────────────────────────────────────────────

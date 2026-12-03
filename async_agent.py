@@ -22,6 +22,8 @@ from zoneinfo import ZoneInfo
 from google import genai
 from google.genai import errors, types
 
+from paths import DATA_DIR
+
 # Reuse all settings from Stage 1 — one source of truth.
 from agent import (
     BASE_DELAY_SECONDS, FALLBACK_MODELS, MAX_STEPS, MODEL, REQUEST_TIMEOUT_MS,
@@ -65,7 +67,7 @@ _unavailable: dict[str, float] = {}     # model -> until when it is out (404 / d
 # start knowing nothing, so its FIRST request waited ~30s on the sick models again.
 # Now each change is written to one small file, and every process reads what the
 # others learned. It's a hint, not a database: a lost update just costs one hedge.
-HEALTH_FILE = Path(__file__).parent / "data" / "model_health.json"
+HEALTH_FILE = DATA_DIR / "model_health.json"
 SYNC_EVERY_SECONDS = 5
 _last_sync = 0.0
 _seen: dict[str, float] = {}  # model -> 'updated' time of the newest entry we adopted

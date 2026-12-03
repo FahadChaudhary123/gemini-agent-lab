@@ -79,6 +79,15 @@ keeps `.env`, `data/` and `documents/` out of the image. Online, each user has t
 The server refuses to start online without login or without accounts.
 Never put `dev_server.py` online: it edits files and runs code on the machine.
 
+**On Vercel** (live: https://gemini-agent-lab.vercel.app). Serverless: every request may run in a different,
+short-lived instance, so the server keeps nothing in memory between requests. Logins (stored as token hashes),
+lockouts, limits, each chat's history, its busy-lock, pending approvals and notes live in Upstash Redis
+(`store.py`; locally the same code uses memory). Setup: project → Storage → **Upstash for Redis** (sets
+`KV_REST_API_URL`/`KV_REST_API_TOKEN`), plus `GEMINI_API_KEY` and `APP_USERS` as environment variables. Then
+`vercel deploy --prod`. `api/index.py` is the entry point, `api/requirements.txt` the slim package list,
+`.vercelignore` keeps secrets and private folders out of the upload. On Vercel login is always on, and every
+`/api/` request answers 503 until the shared store and accounts are set.
+
 ### MCP (share your tools with any AI app, and use anyone's tools)
 ```
 .venv\Scripts\python mcp_agent.py   # your agent, with tools loaded from the servers in mcp_servers.json
@@ -152,6 +161,22 @@ untouched, no critical/major findings. Only then it commits on the branch, and w
 `data/ship/`. Use `--dry-run` to perform all steps without committing, printing which files would be committed.
 It never pushes: you look at the commit, push, and open the PR, where CI and the AI review run again.
 
+**Memory.** Every blocking review finding in a ship run is written to `data/lessons/<repo>-<hash>.md`, and every
+new coding agent on that repo (terminal, web UI, ship) gets those lines in its prompt, as data to learn from,
+not as orders. Only the program writes the file; the agent's tools refuse to touch it. It's plain Markdown:
+read it, edit it, delete lines you disagree with.
+
+### Scoreboard: evals over time
+```
+.venv\Scripts\python scoreboard.py                 # coding agent (python + js) and reviewer evals, recorded
+.venv\Scripts\python scoreboard.py review --repeat 3
+.venv\Scripts\python scoreboard.py --show          # the history, no model calls
+```
+Each run goes to `data/scoreboard.jsonl` with the commit, the models that **actually** answered (fallbacks
+included), score, tokens and time. A regression is flagged when a score drops below the worst of the last 3
+runs (one LLM run is noise) or tokens rise 50% over the recent median. Quota errors are recorded as errors,
+not as scores. Exit code 1 when something is flagged.
+
 ### Stage 8 preview (LangChain)
 ```
 .venv\Scripts\python langchain_agent.py   # same tools + memory, built with LangChain's create_agent + middleware
@@ -169,7 +194,7 @@ The graph draws itself into `data/research_graph.md` (open it in VS Code's Markd
 ```
 .venv\Scripts\python -m pytest -q    # tests/ (examples/ is skipped: those repos are broken on purpose)
 ```
-89 tests, about a minute, no API calls (model behaviour is tested with a fake client): the sandbox and command
+120 tests, about a minute, no API calls (model behaviour is tested with a fake client): the sandbox and command
 allowlist, model fallback and hedging, history trimming, review checks, login and limits, per-user notes.
 Run them before every commit; `review_agent.py` then reviews the change itself.
 
@@ -217,6 +242,8 @@ Run them before every commit; `review_agent.py` then reviews the change itself.
 | `dev_server.py` | Coding agent as a web app: structured events (tool steps, diffs, test counts), approvals over HTTP, one repo + lock |
 | `static/dev.html` | Code-review workbench page: timeline, diff viewer with line numbers, test-run bars, changed files, undo |
 | `review_agent.py` | Code reviewer: diff → 3 parallel read-only specialists → structured findings → verified against changed lines, policy in code |
+| `scoreboard.py` | Runs the coding-agent and reviewer evals, records them over time, flags score and cost regressions |
+| `lessons.py` | Coding agent memory: blocking review findings per repo → next agents' prompt; written by code, never by the agent |
 | `ship_agent.py` | Task → branch → coding agent (no per-edit approval) → review ⇄ fix loop → gates in code → commit; never pushes |
 | `examples/review_demo/` | A base version + a "PR" with planted problems, incl. a prompt-injection comment and a weakened test |
 | `examples/buggy_shop/` | Python backend practice repo with planted bugs (the agent works on a copy in `data/playground/`) |

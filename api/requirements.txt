@@ -1,0 +1,13 @@
+# Only what the chat server (server.py) imports: Vercel limits a function's size, and
+# LangChain/LangGraph/MCP (in the root requirements.txt) are never loaded by it.
+# Same versions as the root file, which the tests run against.
+google-genai==3.6.1
+python-dotenv==1.2.4
+httpx==0.28.1
+tzdata==2026.6
+pydantic==2.14.4
+beautifulsoup4==4.15.0
+ddgs==9.16.1
+pypdf==7.1.1
+numpy==2.5.5
+fastapi==0.165.0

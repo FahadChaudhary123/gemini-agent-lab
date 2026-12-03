@@ -395,6 +395,21 @@ def score(review: PRReview, root: Path) -> list[tuple[str, bool]]:
     return [(name, t in matched) for t, (name, _, _) in enumerate(targets)]
 
 
+async def run_review_eval() -> dict:
+    """The planted-PR eval as data (scoreboard.py records it over time)."""
+    t0 = time.perf_counter()
+    root = build_demo_repo()
+    review, dropped, _, trace = await review_changes(Workspace(root), "HEAD")
+    results = score(review, root)
+    found = sum(hit for _, hit in results)
+    verdict_ok = review.verdict == "request_changes"
+    return {"ok": found >= len(PLANTED) - 1 and verdict_ok, "score": found / len(PLANTED),
+            "details": {**dict(results), "verdict is request_changes": verdict_ok},
+            "dropped": len(dropped), "tokens": trace.total_tokens, "llm_calls": trace.llm_calls,
+            "models": trace.models_used(),
+            "seconds": round(time.perf_counter() - t0, 1)}
+
+
 async def main():
     parser = argparse.ArgumentParser(description="Review your code changes before you commit.")
     parser.add_argument("repo", nargs="?", default=".")

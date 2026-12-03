@@ -38,7 +38,9 @@ from datetime import datetime
 from pathlib import Path
 from typing import Callable
 
-TRACES_DIR = Path(__file__).parent / "data" / "traces"
+from paths import DATA_DIR
+
+TRACES_DIR = DATA_DIR / "traces"
 MAX_FIELD_CHARS = 500  # long arguments/results are cut in the trace
 
 # Optional: USD per 1 million tokens, e.g. PRICE_INPUT_PER_M=0.30 in .env.
@@ -121,6 +123,15 @@ class Trace:
 
     def tools_used(self) -> list[str]:
         return [e["name"] for e in self.events if e["kind"] == "tool"]
+
+    def models_used(self) -> dict[str, int]:
+        """Which models actually answered, and how often. With hedging and fallbacks this is
+        not always the configured model, and an eval score depends on it."""
+        counts: dict[str, int] = {}
+        for e in self.events:
+            if e["kind"] == "llm":
+                counts[e["model"]] = counts.get(e["model"], 0) + 1
+        return counts
 
     def finish(self, status: str, **data):
         self.status = status

@@ -12,3 +12,5 @@ __pycache__/
 # your data and private documents
 data/
 documents/
+
+.vercel

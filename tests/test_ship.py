@@ -130,18 +130,19 @@ def test_long_task_becomes_short_title_with_the_task_in_the_body(py_repo, monkey
     assert title == "Bump X to two" and f"Task: {task}" in body
 
 
-def test_a_failing_full_suite_goes_back_to_the_agent_once(py_repo, monkeypatch, tmp_path):
-    prompts = []
+def test_a_failing_full_suite_goes_to_a_fresh_fixer_once(py_repo, monkeypatch, tmp_path):
+    prompts, agents = [], []
 
     class BreaksThenFixes:
         def __init__(self, ws, auto_approve=False):
             self.ws, self.last_trace = ws, SimpleNamespace(status="done", total_tokens=10)
+            agents.append(self)
 
         async def run(self, task):
             prompts.append(task)
             if len(prompts) == 1:
                 self.ws.edit_file("app.py", "X = 1", "X = 0")      # breaks test_app.py
-            elif task.startswith(sa.FULL_SUITE_FIX):
+            elif sa.FULL_SUITE_FIX in task:
                 self.ws.edit_file("app.py", "X = 0", "X = 3")      # fixes it
             return "done"
 
@@ -152,6 +153,9 @@ def test_a_failing_full_suite_goes_back_to_the_agent_once(py_repo, monkeypatch, 
     monkeypatch.setattr(sa, "DevAgent", BreaksThenFixes)
     assert asyncio.run(sa.ship(py_repo, "change X", "agent/x", None)) is True
     assert len(prompts) == 2 and "Do NOT run the whole test suite" in prompts[0]
+    assert len(agents) == 2                                  # the fix ran in a NEW conversation…
+    assert prompts[1].startswith(sa.FIX_CONTEXT)             # …that gets the task and the diff instead
+    assert "Original task: change X" in prompts[1] and "+X = 0" in prompts[1]
     assert "X = 3" in (py_repo / "app.py").read_text()
 
 
