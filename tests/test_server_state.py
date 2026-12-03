@@ -81,6 +81,15 @@ def test_approval_decisions_go_through_the_store(client):
     assert server.store.get(server.chat_key("decision", "local", sid) + ":" + aid) == "1"
 
 
+def test_the_page_sees_tools_but_not_model_fallbacks(client):
+    shown = []
+    session = server.Session("local", "chat-12345")
+    session.emit = shown.append
+    for kind in ("tool", "denied", "llm_error", "hedge", "llm"):
+        session.on_trace_event({"kind": kind, "name": "x", "model": "gemini-x"})
+    assert [e["kind"] for e in shown] == ["tool", "denied"]
+
+
 def test_saved_history_never_starts_with_half_a_tool_call(client):
     key = server.chat_key("chat", "local", "chat-12345")
     orphan = types.Content(role="user", parts=[types.Part.from_function_response(name="x", response={"r": 1})])

@@ -130,7 +130,9 @@ class Session:
         self.emit = None                     # set while a request is streaming
 
     def on_trace_event(self, e: dict):
-        if self.emit and e["kind"] in {"tool", "llm_error", "denied", "hedge"}:
+        # Only what the USER asked about: tools used and approvals denied. Model failures and
+        # fallbacks are our plumbing; they stay in the trace (data/traces), not on the page.
+        if self.emit and e["kind"] in {"tool", "denied"}:
             self.emit({"type": "step", **{k: e.get(k) for k in ("kind", "name", "model", "seconds", "ok", "args")}})
 
     async def approve(self, name: str, args: dict) -> bool:
