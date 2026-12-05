@@ -34,6 +34,7 @@ from google.genai import types
 from agent import MODEL
 from async_agent import ASYNC_SYSTEM_PROMPT, AsyncAgent
 from async_tools import close_http
+from attachments import FILE_CHARS
 from rag import get_store
 
 KEEP_RECENT_TURNS = 3       # always keep the last N user turns word-for-word
@@ -46,6 +47,12 @@ MEMORY_SYSTEM_PROMPT = ASYNC_SYSTEM_PROMPT + """
 - For questions about the user's documents, use search_documents first and cite
   the source file and page, e.g. (documents/report.pdf, page 3).
 - If search_documents finds nothing relevant, say so instead of guessing.
+- Your own knowledge stops at your training date and is often out of date. For anything
+  that can change (news, prices, rates, sports results, who holds an office, software
+  versions, any "latest", "current", "now" or "this year" question), search the web
+  FIRST, with recent and/or news set, instead of answering from memory. Say how recent
+  your source is (e.g. "as of 3 December 2026"). If results are older than the question
+  needs, say so.
 - The conversation may start with a [MEMORY] summary of earlier messages. Those
   facts are things the user told you in THIS chat: answer from them directly.
   (Saved notes are a different, permanent memory; a fact can be in MEMORY
@@ -68,6 +75,10 @@ def _content_chars(content: types.Content) -> int:
             total += len(str(p.function_call.args))
         elif p.function_response:
             total += len(str(p.function_response.response))
+        elif p.file_data:
+            # An attached picture/PDF has no text, but it is resent (and paid for) on every
+            # call, so it counts, and old ones eventually get summarised away.
+            total += FILE_CHARS
     return total
 
 
@@ -83,6 +94,8 @@ def _render(content: types.Content) -> str:
         elif p.function_response:
             result = str((p.function_response.response or {}).get("result", ""))
             lines.append(f"(tool {p.function_response.name} returned: {result[:300]}...)")
+        elif p.file_data:
+            lines.append(f"(the user attached a {p.file_data.mime_type} file)")
     return "\n".join(lines)
 
 
@@ -101,8 +114,8 @@ class MemoryAgent(AsyncAgent):
         return [i for i, c in enumerate(self.history) if i >= first and c.role == "user"
                 and any(p.text for p in c.parts or [])]
 
-    async def run(self, user_message: str) -> str:
-        answer = await super().run(user_message)
+    async def run(self, user_message: str, files: list[types.Part] | None = None) -> str:
+        answer = await super().run(user_message, files)
         self.trim_old_tool_results()
         await self.maybe_compact()
         return answer

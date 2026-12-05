@@ -33,23 +33,31 @@ New lessons:
 """
 
 import asyncio
+import hmac
+import io
 import json
 import math
 import os
+import re
+import secrets
 import time
 import uuid
 from contextlib import asynccontextmanager
 from pathlib import Path
 
-from fastapi import Depends, FastAPI, HTTPException, Request, Response
-from fastapi.responses import FileResponse, StreamingResponse
+from fastapi import Depends, FastAPI, HTTPException, Query, Request, Response
+from fastapi.responses import FileResponse, RedirectResponse, StreamingResponse
 from pydantic import BaseModel, Field
 
+import httpx
 from google.genai import types
 
+import attachments
 from agent import MODEL
+from async_agent import make_client
 from async_tools import close_http
 from auth import SESSION_HOURS, USERNAME, Limits, LoginGuard, Sessions, Users
+from oauth import AppwriteOAuth, OAuthError, username_for
 from paths import DATA_DIR, ON_VERCEL
 from production_agent import RISKY_TOOLS, ProductionAgent
 from rag import get_store as get_document_store
@@ -69,7 +77,8 @@ SHARE_DOCUMENTS = os.getenv("SHARE_DOCUMENTS", "0" if LOGIN_REQUIRED else "1") =
 DOCUMENT_TOOLS = {"search_documents", "list_documents", "read_file"}
 NOTES_DIR = Path(os.getenv("NOTES_DIR", DATA_DIR / "notes"))
 COOKIE = "agent_session"
-SESSION_IDLE_SECONDS = 3600     # a chat's saved history expires after this long unused
+CHAT_KEEP_SECONDS = int(os.getenv("CHAT_KEEP_DAYS", "30")) * 86400   # a chat is forgotten after this long unused
+MAX_TRANSCRIPT_MESSAGES = 200   # what the page shows when you come back (newest kept)
 BUSY_SECONDS = 330              # the "busy" lock expires on its own if an instance dies mid-answer
 APPROVAL_TIMEOUT_SECONDS = 120
 APPROVAL_POLL_SECONDS = 0.5
@@ -84,6 +93,10 @@ STATIC = Path(__file__).parent / "static"
 
 store = make_store()
 users, guard, logins, limits = Users(), LoginGuard(store), Sessions(store), Limits(store=store)
+oauth = AppwriteOAuth()                      # "Continue with Google" when APPWRITE_* are set
+OAUTH_PROVIDERS = ["google"] if oauth.configured else []
+OAUTH_STATE_COOKIE = "oauth_state"
+PROFILE_SECONDS = 90 * 86400
 
 
 def notes_target(user: str):
@@ -103,7 +116,45 @@ def save_state(agent: ProductionAgent, key: str):
     history = [c.model_dump_json(exclude_none=True) for c in agent.history]
     while history and sum(map(len, history)) > MAX_STATE_CHARS:
         history.pop(0)                     # too big: forget the oldest turns first
-    store.set(key, json.dumps({"summary": agent.summary, "history": history}), ttl=SESSION_IDLE_SECONDS)
+    store.set(key, json.dumps({"summary": agent.summary, "history": history}), ttl=CHAT_KEEP_SECONDS)
+
+
+# The TRANSCRIPT is what the user saw, kept apart from the agent's memory: the memory
+# gets compacted into a summary to save tokens, so it can't show old messages again.
+def load_transcript(user: str, session_id: str) -> list[dict]:
+    raw = store.get(chat_key("log", user, session_id))
+    return json.loads(raw) if raw else []
+
+
+def add_to_transcript(user: str, session_id: str, *messages: dict):
+    # Safe read-modify-write: the chat's "busy" lock means one message at a time per chat.
+    log = (load_transcript(user, session_id) + list(messages))[-MAX_TRANSCRIPT_MESSAGES:]
+    store.set(chat_key("log", user, session_id), json.dumps(log, ensure_ascii=False), ttl=CHAT_KEEP_SECONDS)
+
+
+MAX_CHATS = 50                  # how many conversations the sidebar keeps per user
+
+
+def list_chats(user: str) -> list[dict]:
+    """This user's conversations, newest first: [{id, title, updated}]."""
+    chats = json.loads(store.get(f"chats:{user}") or "[]")
+    oldest = time.time() - CHAT_KEEP_SECONDS
+    return [c for c in chats if c["updated"] > oldest]     # their messages are gone by now
+
+
+def touch_chat(user: str, session_id: str, first_message: str):
+    """Move this chat to the top of the list (and give a new one its title)."""
+    chats = list_chats(user)
+    old = next((c for c in chats if c["id"] == session_id), None)
+    title = old["title"] if old else " ".join(first_message.split())[:60]
+    chats = [{"id": session_id, "title": title, "updated": time.time()}] + \
+            [c for c in chats if c["id"] != session_id]
+    store.set(f"chats:{user}", json.dumps(chats[:MAX_CHATS], ensure_ascii=False), ttl=CHAT_KEEP_SECONDS)
+
+
+def forget_chat(user: str, session_id: str):
+    chats = [c for c in list_chats(user) if c["id"] != session_id]
+    store.set(f"chats:{user}", json.dumps(chats, ensure_ascii=False), ttl=CHAT_KEEP_SECONDS)
 
 
 def load_state(agent: ProductionAgent, key: str):
@@ -111,6 +162,8 @@ def load_state(agent: ProductionAgent, key: str):
         state = json.loads(raw)
         agent.summary = state.get("summary", "")
         agent.history = [types.Content.model_validate_json(c) for c in state.get("history", [])]
+        # Gemini deletes uploaded files after 48 h; a reference to one would fail the whole call.
+        attachments.drop_expired(agent.history, lambda uri: store.get(f"fileuri:{uri}") is not None)
         # After trimming, the history must start with the user's own words, not with half
         # of a tool call: the model API rejects a function response without its call.
         while agent.history and not (agent.history[0].role == "user"
@@ -182,8 +235,9 @@ def client_ip(request: Request) -> str:
 def unsafe_start_reason() -> str | None:
     if not LOCAL and not LOGIN_REQUIRED:
         return f"Refusing to listen on {HOST} without login: anyone could use your API key."
-    if LOGIN_REQUIRED and not users:
-        return "Login is required but there are no accounts. Create one: python auth.py add <name>"
+    if LOGIN_REQUIRED and not users and not OAUTH_PROVIDERS:
+        return ("Login is required but nobody can log in: create an account (python auth.py add <name>) "
+                "or set up Google sign-in (APPWRITE_ENDPOINT, APPWRITE_PROJECT_ID, APPWRITE_API_KEY).")
     if ON_VERCEL and not store.shared:
         return ("On Vercel every request may run in another instance, so logins and limits need a "
                 "shared store: connect Upstash Redis (it sets KV_REST_API_URL and KV_REST_API_TOKEN).")
@@ -242,6 +296,7 @@ SessionId = Field(pattern=r"^[A-Za-z0-9-]{8,64}$")
 class ChatRequest(BaseModel):
     session_id: str = SessionId
     message: str = Field(min_length=1, max_length=MAX_MESSAGE_CHARS)
+    files: list[str] = Field(default_factory=list, max_length=attachments.MAX_FILES_PER_MESSAGE)
 
 
 class ApproveRequest(BaseModel):
@@ -285,8 +340,67 @@ async def logout(request: Request, response: Response):
 @app.get("/api/me")
 async def me(request: Request):
     user = logins.user(request.cookies.get(COOKIE)) if LOGIN_REQUIRED else "local"
-    return {"login_required": LOGIN_REQUIRED, "user": user,
+    profile = json.loads(store.get(f"profile:{user}") or "{}") if user else {}
+    return {"login_required": LOGIN_REQUIRED, "user": user, "name": profile.get("email") or user,
+            "providers": OAUTH_PROVIDERS, "password_login": bool(users), "documents": SHARE_DOCUMENTS,
             "tokens_today": limits.used_today(user) if user else 0, "daily_limit": limits.daily_tokens}
+
+
+def public_url(request: Request) -> str:
+    """This app's address as the browser sees it (behind Vercel's proxy: https + the real host)."""
+    if url := os.getenv("PUBLIC_URL"):
+        return url.rstrip("/")
+    proto = request.headers.get("x-forwarded-proto") if TRUST_PROXY else None
+    host = request.headers.get("x-forwarded-host") if TRUST_PROXY else None
+    base = str(request.base_url).rstrip("/")
+    if proto or host:
+        scheme, rest = base.split("://", 1)
+        base = f"{proto or scheme}://{host or rest}"
+    return base
+
+
+@app.get("/api/oauth/start/{provider}")
+async def oauth_start(provider: str, request: Request):
+    if provider not in OAUTH_PROVIDERS:
+        raise HTTPException(404, "this sign-in method is not set up")
+    state = secrets.token_urlsafe(24)
+    base = public_url(request)
+    target = oauth.login_url(provider, success=f"{base}/api/oauth/callback?state={state}",
+                             failure=f"{base}/?login=failed")
+    response = RedirectResponse(target, status_code=302)
+    # SameSite=Lax, not Strict: the browser comes BACK from another site (Appwrite/Google),
+    # and a Strict cookie would not be sent on that return trip.
+    response.set_cookie(OAUTH_STATE_COOKIE, state, max_age=600, httponly=True, samesite="lax",
+                        secure=COOKIE_SECURE, path="/api/oauth")
+    return response
+
+
+@app.get("/api/oauth/callback")
+async def oauth_callback(request: Request, state: str = "", userId: str = "", secret: str = ""):
+    ip = client_ip(request)
+    # Lock per IP only: a shared name like "oauth" would let ANYONE lock Google sign-in for everyone.
+    name = f"oauth-{ip}"
+    expected = request.cookies.get(OAUTH_STATE_COOKIE, "")
+    failed = RedirectResponse("/?login=failed", status_code=302)
+    failed.delete_cookie(OAUTH_STATE_COOKIE, path="/api/oauth")
+    if guard.locked(name, ip):
+        return failed
+    if not (state and expected and hmac.compare_digest(state, expected)):   # login-CSRF check
+        guard.failed(name, ip)
+        return failed
+    try:
+        account = await oauth.finish(userId, secret)
+    except (OAuthError, httpx.HTTPError):
+        guard.failed(name, ip)
+        return failed
+    user = username_for(account["id"])
+    store.set(f"profile:{user}", json.dumps({"email": account["email"], "name": account["name"]}),
+              ttl=PROFILE_SECONDS)
+    done = RedirectResponse("/", status_code=302)
+    done.delete_cookie(OAUTH_STATE_COOKIE, path="/api/oauth")
+    done.set_cookie(COOKIE, logins.create(user), httponly=True, samesite="strict",
+                    secure=COOKIE_SECURE, max_age=int(SESSION_HOURS * 3600), path="/")
+    return done
 
 
 @app.get("/")
@@ -303,11 +417,61 @@ def sse(data: dict) -> str:
     return f"data: {json.dumps(data, ensure_ascii=False)}\n\n"
 
 
+async def upload_to_gemini(data: bytes, mime: str, name: str) -> str:
+    """Store the file with Gemini (kept 48 h) and return its URI. Tests replace this."""
+    client = make_client()
+    f = await client.aio.files.upload(file=io.BytesIO(data),
+                                      config=types.UploadFileConfig(mime_type=mime, display_name=name))
+    for _ in range(30):                     # PDFs are processed for a moment before they can be used
+        state = str(getattr(f.state, "value", f.state) or "")
+        if state != "PROCESSING":
+            break
+        await asyncio.sleep(1)
+        f = await client.aio.files.get(name=f.name)
+    if state in {"PROCESSING", "FAILED"}:
+        raise HTTPException(422, "Gemini could not read this file.")
+    return f.uri
+
+
+def my_file(user: str, file_id: str) -> dict | None:
+    raw = store.get(f"file:{user}:{file_id}") if re.match(attachments.FILE_ID, file_id) else None
+    return json.loads(raw) if raw else None
+
+
+@app.post("/api/upload")
+async def upload(request: Request, name: str = Query(min_length=1, max_length=300),
+                 user: str = Depends(current_user)):
+    """The body IS the file (no multipart form: one less library on Vercel)."""
+    if LOGIN_REQUIRED and (why := limits.check(user)):
+        raise HTTPException(429, why)
+    mime = request.headers.get("content-type", "").split(";")[0].strip().lower()
+    data = bytearray()
+    async for chunk in request.stream():   # stop reading as soon as it's too big
+        data += chunk
+        if len(data) > attachments.MAX_BYTES:
+            raise HTTPException(413, f"The file is too big (max {attachments.MAX_BYTES // 1_000_000} MB).")
+    if why := attachments.problem_with(bytes(data), mime):
+        raise HTTPException(415, why)
+    day = time.strftime("%Y%m%d", time.gmtime())
+    if store.incr(f"uploads:{user}:{day}", ttl=86400) > attachments.MAX_UPLOADS_PER_DAY:
+        raise HTTPException(429, f"You can add {attachments.MAX_UPLOADS_PER_DAY} files per day.")
+    name = attachments.clean_name(name)
+    uri = await upload_to_gemini(bytes(data), mime, name)
+    file_id = uuid.uuid4().hex             # the browser only ever sees this, never the URI
+    store.set(f"file:{user}:{file_id}", json.dumps({"uri": uri, "mime": mime, "name": name}),
+              ttl=attachments.FILE_SECONDS)
+    store.set(f"fileuri:{uri}", "1", ttl=attachments.FILE_SECONDS)
+    return {"id": file_id, "name": name, "mime": mime}
+
+
 @app.post("/api/chat")
 async def chat(req: ChatRequest, user: str = Depends(current_user)):
     busy, state = chat_key("busy", user, req.session_id), chat_key("chat", user, req.session_id)
     if LOGIN_REQUIRED and (why := limits.check(user)):
         raise HTTPException(429, why)
+    files = [my_file(user, fid) for fid in dict.fromkeys(req.files)]   # only YOUR uploads
+    if None in files:
+        raise HTTPException(400, "An attached file has expired or doesn't exist. Please add it again.")
     # One message at a time per chat, across ALL instances: only one can create this key.
     if not store.set_nx(busy, "1", ttl=BUSY_SECONDS):
         raise HTTPException(409, "still working on your previous message")
@@ -316,18 +480,31 @@ async def chat(req: ChatRequest, user: str = Depends(current_user)):
 
     async def work():
         session.emit = queue.put_nowait
+        reply = None
         try:
             load_state(session.agent, state)
             with notes_for(notes_target(user)):  # save_note/read_notes → THIS user's notes
-                answer = await session.agent.run(req.message)
+                answer = await session.agent.run(req.message, files=attachments.parts_for(files))
             save_state(session.agent, state)
+            reply = {"role": "bot", "text": answer}
             queue.put_nowait({"type": "answer", "text": answer})
+        except asyncio.CancelledError:
+            raise                                # tab closed: nothing was shown, nothing to save
         except Exception as e:
-            queue.put_nowait({"type": "error", "text": f"{type(e).__name__}: {e}"})
+            reply = {"role": "error", "text": f"{type(e).__name__}: {e}"}
+            queue.put_nowait({"type": "error", "text": reply["text"]})
         finally:
             if t := session.agent.last_trace:
                 limits.add_tokens(user, t.total_tokens)
                 queue.put_nowait({"type": "stats", "text": t.one_line(), "trace": t.id})
+                if reply:
+                    reply["stats"] = t.one_line()
+            if reply:
+                said = {"role": "user", "text": req.message}
+                if files:
+                    said["files"] = [f["name"] for f in files]
+                add_to_transcript(user, req.session_id, said, reply)
+                touch_chat(user, req.session_id, req.message)
             session.emit = None
             store.delete(busy)
             queue.put_nowait(None)  # end of stream
@@ -358,10 +535,30 @@ async def approve(req: ApproveRequest, user: str = Depends(current_user)):
     return {"ok": True}
 
 
+@app.get("/api/history")
+async def history(session_id: str = Query(pattern=r"^[A-Za-z0-9-]{8,64}$"), user: str = Depends(current_user)):
+    """The messages of THIS user's chat, to show again after a reload or a new login."""
+    messages = load_transcript(user, session_id)
+    if messages and not any(c["id"] == session_id for c in list_chats(user)):
+        # a chat from before the sidebar existed: give it its place in the list
+        first = next((m["text"] for m in messages if m["role"] == "user"), "Earlier chat")
+        touch_chat(user, session_id, first)
+    return {"messages": messages}
+
+
+@app.get("/api/chats")
+async def chats(user: str = Depends(current_user)):
+    """The sidebar: this user's earlier conversations, newest first."""
+    return {"chats": list_chats(user)}
+
+
 @app.post("/api/reset")
 async def reset(req: ResetRequest, user: str = Depends(current_user)):
-    if not store.get(chat_key("busy", user, req.session_id)):
-        store.delete(chat_key("chat", user, req.session_id))
+    """Delete one conversation (its memory, its messages and its place in the list)."""
+    if store.get(chat_key("busy", user, req.session_id)):
+        raise HTTPException(409, "This chat is still answering; try again in a moment.")
+    store.delete(chat_key("chat", user, req.session_id), chat_key("log", user, req.session_id))
+    forget_chat(user, req.session_id)
     return {"ok": True}
 
 

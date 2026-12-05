@@ -343,16 +343,19 @@ class AsyncAgent:
             print(f"  ↪️  {model} network issue ({type(e).__name__}) — cooling down {cooldown:.0f}s")
             raise
 
-    async def run(self, user_message: str) -> str:
+    async def run(self, user_message: str, files: list[types.Part] | None = None) -> str:
         checkpoint = len(self.history)
         try:
-            return await self._run_turn(user_message)
+            return await self._run_turn(user_message, files)
         except BaseException:  # includes Ctrl+C / task cancellation
             del self.history[checkpoint:]
             raise
 
-    async def _run_turn(self, user_message: str) -> str:
-        self.history.append(types.Content(role="user", parts=[types.Part.from_text(text=user_message)]))
+    async def _run_turn(self, user_message: str, files: list[types.Part] | None = None) -> str:
+        # Attached pictures/documents (attachments.py) go BEFORE the question: models answer
+        # better about a file they have "seen" before reading what to do with it.
+        self.history.append(types.Content(role="user", parts=[*(files or []),
+                                                              types.Part.from_text(text=user_message)]))
 
         for step in range(1, self.max_steps + 1):
             # 1. THINK

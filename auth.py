@@ -53,6 +53,8 @@ LOCKOUT_SECONDS = 15 * 60
 SESSION_HOURS = float(os.getenv("SESSION_HOURS", "12"))
 REQUESTS_PER_MINUTE = int(os.getenv("REQUESTS_PER_MINUTE", "10"))
 DAILY_TOKENS_PER_USER = int(os.getenv("DAILY_TOKENS_PER_USER", "200000"))
+# With open sign-up (Google login) many users share ONE Gemini key: a cap for ALL of them.
+DAILY_TOKENS_ALL_USERS = int(os.getenv("DAILY_TOKENS_ALL_USERS", "1000000"))
 
 
 def _hash(password: str, salt: bytes) -> bytes:
@@ -152,13 +154,15 @@ class Sessions:
 
 class Limits:
     def __init__(self, per_minute: int = REQUESTS_PER_MINUTE, daily_tokens: int = DAILY_TOKENS_PER_USER,
-                 store: Store | None = None, clock=time.time):
-        self.per_minute, self.daily_tokens = per_minute, daily_tokens
+                 store: Store | None = None, clock=time.time, daily_tokens_all: int = DAILY_TOKENS_ALL_USERS):
+        self.per_minute, self.daily_tokens, self.daily_tokens_all = per_minute, daily_tokens, daily_tokens_all
         self.store = store or make_store()
         self.clock = clock
 
     def check(self, user: str) -> str | None:
         """None = allowed (and counted); otherwise the reason it is not."""
+        if self.used_today("*") >= self.daily_tokens_all:          # "*" = everyone together
+            return "The app has used its token budget for today. Please come back tomorrow."
         used = self.used_today(user)
         if used >= self.daily_tokens:
             return f"Daily limit reached ({used:,} of {self.daily_tokens:,} tokens). It resets tomorrow."
@@ -168,7 +172,8 @@ class Limits:
         return None
 
     def add_tokens(self, user: str, n: int):
-        self.store.incr(f"tokens:{user}:{date.today().isoformat()}", n, ttl=2 * 86400)
+        for who in (user, "*"):
+            self.store.incr(f"tokens:{who}:{date.today().isoformat()}", n, ttl=2 * 86400)
 
     def used_today(self, user: str) -> int:
         return int(self.store.get(f"tokens:{user}:{date.today().isoformat()}") or 0)

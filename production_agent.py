@@ -20,6 +20,7 @@ Inspect traces any time:
 import asyncio
 import json
 import sys
+from datetime import datetime, timezone
 
 from agent import MODEL
 from async_tools import close_http
@@ -40,13 +41,22 @@ class ProductionAgent(MemoryAgent):
         self.last_trace: Trace | None = None
         self.session: list[dict] = []  # summaries of every request this session
         self.on_event = None           # optional live listener for trace events (server.py)
+        self.base_prompt = self.config.system_instruction
 
-    async def run(self, user_message: str) -> str:
+    def tell_the_date(self):
+        """Without this the model believes it is still its training year: it answers
+        "the latest version is…" from memory and never thinks of searching."""
+        today = datetime.now(timezone.utc).strftime("%A, %d %B %Y")
+        self.config.system_instruction = (f"{self.base_prompt}\n- Today is {today} (UTC). Anything you "
+                                          "remember may have changed since your training.")
+
+    async def run(self, user_message: str, files=None) -> str:
+        self.tell_the_date()
         with start_trace(user_message, MAX_TOKENS_PER_REQUEST, self.on_event) as trace:
             self.last_trace = trace
             try:
                 async with asyncio.timeout(MAX_SECONDS_PER_REQUEST):
-                    answer = await super().run(user_message)
+                    answer = await super().run(user_message, files)
                 trace.finish("ok", answer=answer)
                 return answer
             except TimeoutError:

@@ -41,15 +41,27 @@ MAX_REDIRECTS = 5
 # web_search — sync on purpose (see lesson 1)
 # ---------------------------------------------------------------------------
 
-def web_search(query: str, max_results: int = 5) -> str:
-    """Search the web with DuckDuckGo."""
-    results = DDGS().text(query, max_results=max(1, min(int(max_results), MAX_SEARCH_RESULTS)))
+RECENT = {"day": "d", "week": "w", "month": "m", "year": "y"}
+
+
+def web_search(query: str, max_results: int = 5, recent: str = "", news: bool = False) -> str:
+    """Search the web with DuckDuckGo. `recent` keeps only pages from the last day/week/
+    month/year; `news` searches news articles, which come WITH their publication date, so
+    the model can tell this week's result from a three-year-old one."""
+    n = max(1, min(int(max_results), MAX_SEARCH_RESULTS))
+    timelimit = RECENT.get(str(recent).lower())
+    ddgs = DDGS()
+    if news:
+        results = ddgs.news(query, max_results=n, timelimit=timelimit)
+    else:
+        results = ddgs.text(query, max_results=n, timelimit=timelimit)
     if not results:
-        return f"No results for '{query}'."
-    return "\n\n".join(
-        f"[{i}] {r['title']}\nURL: {r['href']}\n{r['body']}"
-        for i, r in enumerate(results, 1)
-    )
+        return f"No results for '{query}'" + (f" in the last {recent}" if timelimit else "") + "."
+    lines = []
+    for i, r in enumerate(results, 1):
+        dated = f"Published: {r['date'][:10]} · {r.get('source', '')}\n" if r.get("date") else ""
+        lines.append(f"[{i}] {r['title']}\nURL: {r.get('href') or r.get('url')}\n{dated}{r['body']}")
+    return "\n\n".join(lines)
 
 
 # ---------------------------------------------------------------------------
@@ -116,12 +128,19 @@ WEB_TOOL_DECLARATIONS = [
     {
         "name": "web_search",
         "description": "Search the web. Returns titles, URLs and short snippets. Snippets can be "
-                       "outdated or incomplete — use read_webpage on the best URLs for real facts.",
+                       "outdated or incomplete — use read_webpage on the best URLs for real facts. "
+                       "For anything current (news, prices, scores, releases, 'latest'), set recent "
+                       "and/or news=true so old pages are left out.",
         "parameters_json_schema": {
             "type": "object",
             "properties": {
-                "query": {"type": "string", "description": "Search query, like you'd type into a search engine"},
+                "query": {"type": "string", "description": "Search query, like you'd type into a search engine. "
+                          "Don't add a year unless the user asked about that year."},
                 "max_results": {"type": "integer", "description": f"1-{MAX_SEARCH_RESULTS}, default 5"},
+                "recent": {"type": "string", "enum": ["day", "week", "month", "year"],
+                           "description": "Only results from this recent period."},
+                "news": {"type": "boolean", "description": "Search news articles (each has its publication "
+                         "date). Use for events, sports, politics, markets, announcements."},
             },
             "required": ["query"],
         },
